@@ -1,0 +1,155 @@
+#!/bin/sh
+set -eu
+umask 077
+
+usage() {
+  cat <<'EOF'
+nvim-jump open DIR
+
+  Start or reopen one Neovim draft. Use :w to save locally and :wq to quit.
+  Jump can capture the live text and cursor before you write the draft.
+  Discarding changes with :q! pauses capture until you reopen the draft.
+
+Jump calls these commands automatically.
+  nvim-jump capture SOURCE EMPTY_DIR
+  nvim-jump restore PAYLOAD EMPTY_DIR
+EOF
+}
+
+case "$#:${1:-}" in
+  1:-h|1:--help) usage; exit 0 ;;
+  2:open|3:capture|3:restore) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+export NVIM_JUMP_OP="$1" NVIM_JUMP_DIR="${2:?Missing directory}" NVIM_JUMP_OUT="${3:-}"
+if [ "$1" = open ] && [ -t 0 ] && [ -t 1 ]; then
+  set --
+else
+  set -- --headless
+fi
+
+exec nvim "$@" -u NONE -i NONE --noplugin -n -c 'lua
+local api, fn, env = vim.api, vim.fn, vim.env
+local op, out = env.NVIM_JUMP_OP, env.NVIM_JUMP_OUT
+local dir = fn.fnamemodify(env.NVIM_JUMP_DIR, ":p"):gsub("/$", "")
+local file, live = dir .. "/scratch.json", dir .. "/live"
+local server, discarded = live .. "/server", live .. "/discarded"
+local format = "nvim-v1"
+local inactive = "switch back to the draft before saving"
+local buf = api.nvim_get_current_buf()
+
+local function write(path, bytes)
+  assert(fn.writefile({bytes}, path, "b") == 0, "could not write draft")
+end
+
+local function snapshot()
+  if api.nvim_get_current_buf() ~= buf or api.nvim_buf_get_name(buf) ~= "nvim-jump://draft" then return nil end
+  return vim.json.encode({format, api.nvim_buf_get_lines(buf, 0, -1, true), api.nvim_win_get_cursor(0)})
+end
+
+local function reopen()
+  -- Insert mode can put the cursor one byte past the last character.
+  vim.o.virtualedit = "onemore"
+  vim.bo.modeline = false
+  vim.bo.buftype = "acwrite"
+  api.nvim_buf_set_name(buf, "nvim-jump://draft")
+  if op == "open" and fn.getftype(file) == "" then return end
+  assert(fn.getftype(file) == "file", "missing or invalid scratch.json")
+  local bytes = table.concat(fn.readfile(file, "b"), "\n")
+  local version, lines, cursor = unpack(vim.json.decode(bytes))
+  assert(version == format, "unsupported draft version")
+  vim.bo.undolevels = -1
+  api.nvim_buf_set_lines(buf, 0, -1, true, lines)
+  vim.cmd("setlocal undolevels<")
+  vim.bo.modified = false
+  api.nvim_win_set_cursor(0, cursor)
+  assert(snapshot() == bytes, "draft or cursor changed on reopen")
+end
+
+local function attach()
+  reopen()
+  if fn.getftype(live) == "dir" and fn.getftype(discarded) == "file"
+      and vim.deep_equal(fn.readfile(discarded, "b"), {format}) then
+    assert(fn.delete(discarded) == 0, "draft already open")
+  else
+    if fn.isdirectory(dir) == 0 then fn.mkdir(dir, "p", 448) end
+    assert(fn.getftype(live) == "", "draft open or interrupted. Recover a checkpoint in a new directory after a crash.")
+    assert(fn.mkdir(live, "", 448) == 1, "cannot attach to draft")
+  end
+  local function save()
+    write(live .. "/pending", assert(snapshot(), inactive))
+    assert(fn.rename(live .. "/pending", file) == 0, "could not save draft")
+    vim.bo.modified = false
+  end
+  api.nvim_create_autocmd("BufWriteCmd", {buffer=buf, callback=save})
+  api.nvim_create_autocmd("VimLeavePre", {callback=function()
+    -- A periodic saver must not replace a live checkpoint with stale data after :q!.
+    if api.nvim_get_current_buf() ~= buf or vim.bo.modified then
+      write(server, format)
+      assert(fn.rename(server, discarded) == 0)
+      return
+    end
+    save()
+    assert(fn.delete(server) == 0 and fn.delete(live, "d") == 0)
+  end})
+  _G.jump_snapshot = function() return snapshot() or inactive end
+  write(server, vim.v.servername)
+
+  vim.o.laststatus = 2
+  vim.o.linebreak = true
+  vim.o.scrolloff = 3
+  vim.opt.fillchars:append({eob=" "})
+  vim.b.draft = fn.fnamemodify(dir, ":t")
+  vim.o.statusline = [[  nvim-jump   %<%{get(b:,"draft",bufname())}%m%=   ]]
+    .. [[%{exists("b:draft") ? ":w save locally   :wq quit" : "Return to draft to resume capture"}   %{line(".")}:%v  ]]
+end
+
+local function read_live()
+  assert(fn.getftype(live) == "dir" and fn.getftype(server) == "file",
+         "editor unavailable. Reopen the draft after discarding changes.")
+  local addr = fn.readfile(server)[1]
+  assert(addr and addr ~= "" and fn.getftype(addr) == "socket", "draft editor unavailable")
+  -- An editor suspended by Ctrl-Z cannot answer RPC. Bound only the client.
+  local bytes
+  local function receive(_, lines)
+    local line = lines[1] or ""
+    if line == inactive or line:sub(1, 1) == "[" then bytes = line end
+  end
+  local client = fn.jobstart({vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n",
+    "--server", addr, "--remote-expr", "luaeval(\"jump_snapshot()\")"}, {
+      stdout_buffered=true, on_stdout=receive, stderr_buffered=true, on_stderr=receive
+  })
+  local status = fn.jobwait({client}, 3000)[1]
+  if status < 0 then fn.jobstop(client) end
+  assert(status == 0 and bytes, "draft editor did not respond. Check that it is running.")
+  assert(bytes ~= inactive, inactive)
+  return bytes
+end
+
+local function run()
+  if op == "open" then return attach() end
+  assert(out ~= "" and #fn.readdir(out) == 0, "expected an empty output directory")
+  local bytes
+  if op == "capture" and fn.getftype(live) ~= "" then
+    -- A dead editor must never be mistaken for the older local file.
+    bytes = read_live()
+  else
+    if op == "restore" then
+      assert(env.JUMP_FORMAT == format and #fn.readdir(dir) == 1, "unexpected draft format or payload")
+    end
+    reopen()
+    bytes = snapshot()
+  end
+  write(out .. "/scratch.json", bytes)
+  if op == "capture" then io.stdout:write(vim.json.encode({format=format}) .. "\n") end
+  vim.cmd("qa!")
+end
+
+local ok, err = pcall(run)
+if not ok then
+  local message = tostring(err):gsub("^%[string \":lua\"%]:%d+: ", "")
+  io.stderr:write("nvim-jump: ", message, "\n")
+  vim.cmd("cquit 1")
+end
+'
